@@ -177,30 +177,6 @@ impl FolderView {
         .detach();
     }
 
-    fn quick_clipboard(&self, me: &Me, with_items: bool) -> Vec<Quick> {
-        let paste_ok = rf_win::clipboard::can_paste();
-        if !with_items {
-            return vec![
-                Quick::new(L::ClipboardPaste, t!("Yapıştır  (Ctrl+V)"), paste_ok, act(me, |v, w, cx| v.paste(w, cx))),
-                Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.folder_properties(cx))),
-            ];
-        }
-        vec![
-            Quick::new(L::Scissors, t!("Kes  (Ctrl+X)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))),
-            Quick::new(L::Copy, t!("Kopyala  (Ctrl+C)"), true, act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))),
-            Quick::new(
-                L::ClipboardPaste,
-                t!("Yapıştır  (Ctrl+V)"),
-                paste_ok,
-                act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
-            ),
-            Quick::new(L::TextCursorInput, t!("Yeniden adlandır  (F2)"), true, act(me, |v, w, cx| v.rename_selection(w, cx))),
-            Quick::new(L::Share2, t!("Paylaş"), true, act(me, |v, w, cx| v.share(w, cx))),
-            Quick::new(L::Trash, t!("Sil  (Del)"), true, act(me, |v, w, cx| v.delete_selected(false, w, cx))),
-            Quick::new(L::Wrench, t!("Özellikler  (Alt+Enter)"), true, act(me, |v, _, cx| v.properties(cx))),
-        ]
-    }
-
     fn items_menu(&self, me: &Me, dir: &std::path::Path, items: &[PathBuf], cx: &mut Context<Self>) -> Menu {
         let single_dir = items.len() == 1 && self.selected_is_single_dir();
         // one archive that opens like a folder: it can open in a new tab or window too (Discord, 2026-11-20)
@@ -277,16 +253,28 @@ impl FolderView {
                 click: None,
             });
         }
-        if explorer_theme && rf_win::clipboard::can_paste() {
-            v.push(
-                Item::action(
-                    t!("Yapıştır"),
-                    icon(L::ClipboardPaste),
-                    act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
-                )
-                .hint("Ctrl+V"),
-            );
+        // Cut, Copy, Paste, Rename, Share, Delete: rows of the list (the user, 2026-12-02), not a strip of buttons on top
+        if !v.is_empty() {
+            v.push(Item::Separator);
         }
+        v.push(Item::action(t!("Kes"), icon(L::Scissors), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Move, w, cx))).hint("Ctrl+X"));
+        v.push(Item::action(t!("Kopyala"), icon(L::Copy), act(me, |v, w, cx| v.copy_to_clipboard(Transfer::Copy, w, cx))).hint("Ctrl+C"));
+        v.push(
+            Item::action(
+                t!("Yapıştır"),
+                icon(L::ClipboardPaste),
+                act(me, |v, w, cx| if v.selected_is_single_dir() { v.paste_into_selected(w, cx) } else { v.paste(w, cx) }),
+            )
+            .hint("Ctrl+V")
+            .enabled(rf_win::clipboard::can_paste()),
+        );
+        v.push(Item::action(t!("Yeniden adlandır"), icon(L::TextCursorInput), act(me, |v, w, cx| v.rename_selection(w, cx))).hint("F2"));
+        // (Windows' share sheet needs real files)
+        if !in_archive {
+            v.push(Item::action(t!("Paylaş"), icon(L::Share2), act(me, |v, w, cx| v.share(w, cx))));
+        }
+        v.push(Item::action(t!("Sil"), icon(L::Trash), act(me, |v, w, cx| v.delete_selected(false, w, cx))).hint("Del"));
+        v.push(Item::Separator);
         // Explorer's "Send to" in the first menu (issue 117): its entries come with the shell's items (see `show_context_menu`)
         if send_to_fits(items, cx) {
             v.push(Item::Sub { hint: None, label: t!("Gönder").into(), icon: icon(L::Send), items: Sub::Pending { key: "sendto", fallback: None }, click: None });
@@ -575,14 +563,7 @@ impl FolderView {
         }
         if single_dir && mp.terminal && can_open_terminal(&target_dir) {
             v.push(Item::Separator);
-            let d = target_dir.clone();
-            // "as administrator" is the row's side button, not a row of its own (the user, 2026-11-30)
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint("Ctrl+Shift+`")
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            v.push(terminal_row(target_dir.clone()));
         }
         v.push(Item::Separator);
         v.push(Item::Sub { hint: (!full).then(|| "Shift".into()),
@@ -591,18 +572,9 @@ impl FolderView {
             items: Sub::Pending { key: "more", fallback: None },
             click: None,
         });
-        if explorer_theme && mp.properties {
-            v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter"));
-        }
-        let mut quick = self.quick_clipboard(me, true);
-        if explorer_theme {
-            quick.retain(|q| !matches!(q.icon, L::ClipboardPaste | L::Wrench));
-        }
-        if in_archive {
-            // (Windows' share sheet needs real files)
-            quick.retain(|q| q.icon != L::Share2);
-        }
-        Menu { quick, items: v }
+        // Properties is always the last row (the menu's "more" row, held back or not, is put before it: `MenuView::set_pending`)
+        v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.properties(cx))).hint("Alt+Enter"));
+        Menu { quick: Vec::new(), items: v }
     }
 
     fn background_menu(&self, me: &Me, dir: &std::path::Path, cx: &mut Context<Self>) -> Menu {
@@ -619,9 +591,6 @@ impl FolderView {
         if mp.refresh {
             v.push(Item::action(t!("Yenile"), icon(L::RotateCw), act(me, |v, _, cx| v.refresh(cx))).hint("Ctrl+R"));
         }
-        if cx.global::<crate::settings::Settings>().menu.select {
-            v.push(Item::sub(t!("Seç"), icon(L::SquareCheck), select_items(me, !self.selected.is_empty())));
-        }
         v.push(Item::Separator);
         // what Ctrl+Z and Ctrl+Y would do, when there is something (issue 55: Explorer's "Undo Delete")
         let (undo, redo) = crate::undo::next_labels();
@@ -633,17 +602,14 @@ impl FolderView {
         }
         let fallback = Rc::new(own_new_items(me));
         v.push(Item::Sub { hint: None, label: t!("Yeni").into(), icon: icon(L::CirclePlus), items: Sub::Pending { key: "new", fallback: Some(fallback) }, click: None });
+        // Paste (the row that "Paste shortcut" had; it was the clipboard strip's button before)
+        v.push(Item::action(t!("Yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste(w, cx))).hint("Ctrl+V").enabled(rf_win::clipboard::can_paste()));
         // (the archive's top level is the archive FILE, which exists: only a real folder is not inside one, issue 447)
         let in_archive = crate::archive_view::split(dir).is_some() && !dir.is_dir();
-        if !in_archive {
-            v.push(Item::action(t!("Kısayol yapıştır"), icon(L::ClipboardPaste), act(me, |v, w, cx| v.paste_shortcuts(w, cx))).enabled(rf_win::clipboard::has_files()));
-        }
         // HyperDownload installed: a link downloaded into this folder (it was only in the command palette)
         if !in_archive && !rf_win::ftp::is_ftp(dir) && crate::addons::installed(crate::hyperdownload::ID).is_some() {
             v.push(Item::action(t!("Bağlantıdan indir…"), icon(L::Download), act(me, |v, w, cx| v.download_from_link(w, cx))));
         }
-        let d = dir.to_path_buf();
-        v.push(Item::action(t!("Kenar çubuğuna sabitle"), icon(L::Pin), act(me, move |v, _, cx| v.pin(d.clone(), cx))));
         v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
         if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_ftp(dir) {
             let d = dir.to_path_buf();
@@ -651,40 +617,18 @@ impl FolderView {
                 cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
             })));
         }
-        let show_hidden = self.filter.show_hidden;
-        if mp.show_hidden {
-            v.push(Item::action(t!("Gizli öğeleri göster"), icon(L::Eye), act(me, |v, _, cx| v.toggle_hidden(cx))).checked(show_hidden).hint("Ctrl+H"));
-        }
-        v.push(Item::Separator);
         if can_open_terminal(dir) {
-            let d = dir.to_path_buf();
-            // "as administrator" is the row's side button, not a row of its own (the user, 2026-11-30)
-            let da = d.clone();
-            v.push(
-                Item::action(t!("Terminalde aç"), icon(L::SquareTerminal), move |_, _| open_terminal(d.clone()))
-                    .hint("Ctrl+Shift+`")
-                    .side(L::ShieldCheck, t!("Terminalde yönetici olarak aç"), true, move |_, _| open_terminal_admin(da.clone())),
-            );
+            v.push(terminal_row(dir.to_path_buf()));
         }
         // the folder organizer: only where the folder has rules
         if !self.is_search() && crate::organizer::has_rules_for(dir, cx) {
             let d = dir.to_path_buf();
             v.push(Item::action(t!("Klasörü düzenle"), icon(L::WandSparkles), move |w, cx| crate::organizer::organize_folder(d.clone(), w, cx)));
         }
-        // Git (Files: initialize / clone from the folder background)
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) {
-            let mut git_items = Vec::new();
-            if self.git.is_none() {
-                let (m, d) = (me.clone(), dir.to_path_buf());
-                git_items.push(Item::action(t!("Git deposu başlat"), icon(L::GitBranchPlus), move |_, cx| crate::git_ui::init_repo(m.clone(), d.clone(), cx)));
-            }
-            let (m, d) = (me.clone(), dir.to_path_buf());
-            git_items.push(Item::action(t!("Depoyu klonla…"), icon(L::GitFork), move |w, cx| crate::git_ui::clone_dialog(m.clone(), d.clone(), w, cx)));
-            v.push(Item::sub("Git", icon(L::GitBranch), git_items));
-        }
         v.push(Item::Separator);
-        v.push(Item::Sub { hint: None, label: t!("Diğer seçenekleri göster").into(), icon: icon(L::Ellipsis), items: Sub::Pending { key: "more", fallback: None }, click: None });
-        Menu { quick: self.quick_clipboard(me, false), items: v }
+        v.push(Item::action(t!("Özellikler"), icon(L::Wrench), act(me, |v, _, cx| v.folder_properties(cx))));
+        // (no clipboard strip on top: Paste has its row)
+        Menu { quick: Vec::new(), items: v }
     }
 
     /// F2 from the menu: bulk rename for several items, inline for one.
@@ -1010,6 +954,7 @@ fn new_menu_order(labels: &[&str], text_label: &str) -> Vec<Option<usize>> {
 }
 
 /// "Seç": select all, select none, invert (the same commands as the toolbar's "..." menu); `has_selection` enables "Hiçbirini seçme".
+#[allow(dead_code)] // (the background menu no longer has a "Select" row)
 fn select_items(me: &Me, has_selection: bool) -> Vec<Item> {
     vec![
         Item::action(t!("Tümünü seç"), icon(L::SquareCheck), act(me, |v, _, cx| v.select_all_items(cx))).hint("Ctrl+A"),
@@ -1224,6 +1169,14 @@ fn archive_password(dest: PathBuf, finish: Finish, first: Option<String>, window
         window,
         cx,
     );
+}
+
+/// "Open in Terminal" with its shortcut and an arrow: a click on the row opens a terminal in `dir`, and the submenu (hover or the
+/// right arrow) has "as administrator" (the user, 2026-12-01: a submenu of the row, not a button beside it).
+fn terminal_row(dir: PathBuf) -> Item {
+    let admin_dir = dir.clone();
+    let admin = vec![Item::action(t!("Terminalde yönetici olarak aç"), icon(L::ShieldCheck), move |_, _| open_terminal_admin(admin_dir.clone()))];
+    Item::sub_click(t!("Terminalde aç"), icon(L::SquareTerminal), admin, move |_, _| open_terminal(dir.clone())).hint("Ctrl+Shift+`")
 }
 
 /// Whether a terminal can start in `dir`: not on an FTP site, not on a server's list of shares (`\\server`), and not in an archive

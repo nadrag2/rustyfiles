@@ -697,6 +697,13 @@ fn select_between(selected: &mut HashSet<u32>, visible: &[u32], from: usize, to:
     to.min(last)
 }
 
+/// `base` plus the visible items from `from` to `to` (either way round).
+fn with_range(base: &HashSet<u32>, visible: &[u32], from: usize, to: usize) -> HashSet<u32> {
+    let mut set = base.clone();
+    set.extend(extend_range(from, to).filter_map(|vi| visible.get(vi).copied()));
+    set
+}
+
 pub struct FolderView {
     pub history: History,
     /// Set by the workspace while this view is one of two panes.
@@ -787,6 +794,9 @@ pub struct FolderView {
     sortx: sort_ext::SortxState,
     cursor: Option<usize>,
     anchor: Option<usize>,
+    /// A run of Ctrl+Shift+arrow moves: (anchor, cursor it ended on, the selection from before the run). The run goes on while the
+    /// selection is still what it left; any other change of it starts a new run.
+    add_base: Option<(usize, usize, HashSet<u32>)>,
     pub loading: bool,
     pub error: Option<String>,
     pub load_ms: Option<u128>,
@@ -1062,6 +1072,7 @@ impl FolderView {
             sortx: Default::default(),
             cursor: None,
             anchor: None,
+            add_base: None,
             loading: false,
             error: None,
             load_ms: None,
@@ -3196,6 +3207,45 @@ impl FolderView {
         } else {
             self.select_only(next);
         }
+        if self.list_rows > 0 {
+            self.reveal_list_column(next);
+        } else {
+            let row = if self.view_mode == ViewMode::Grid { self.grid_line_of(next) } else { self.list_row(next) };
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+arrow: the selection grows from the anchor to the item the cursor moves to, or shrinks again when the cursor goes back,
+    /// and what was selected before the run of moves stays selected (Explorer's Ctrl+Shift+arrow).
+    fn add_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.visible.is_empty() || self.renaming.is_some() {
+            return;
+        }
+        let last = self.visible.len() as isize - 1;
+        let next = match self.cursor {
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    last
+                }
+            }
+            Some(c) if self.grid_grouped() && self.grid_cols > 1 && delta.unsigned_abs() == self.grid_cols => self.grid_vertical(c, delta > 0) as isize,
+            Some(c) => (c as isize + delta).clamp(0, last),
+        } as usize;
+        let anchor_now = self.anchor.or(self.cursor).unwrap_or(next);
+        let run = self.add_base.take().filter(|(a, c, base)| {
+            self.cursor == Some(*c) && *a == anchor_now && self.selected == with_range(base, &self.visible, *a, *c)
+        });
+        let (anchor, base) = match run {
+            Some((a, _, base)) => (a, base),
+            None => (self.cursor.unwrap_or(next), self.selected.clone()),
+        };
+        self.selected = with_range(&base, &self.visible, anchor, next);
+        self.cursor = Some(next);
+        self.anchor = Some(anchor);
+        self.add_base = Some((anchor, next, base));
         if self.list_rows > 0 {
             self.reveal_list_column(next);
         } else {
@@ -7436,6 +7486,28 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_cursor(-this.row_step(), false, cx)))
             .on_action(cx.listener(|this, _: &ExtendNext, _, cx| this.move_cursor(this.row_step(), true, cx)))
             .on_action(cx.listener(|this, _: &ExtendPrev, _, cx| this.move_cursor(-this.row_step(), true, cx)))
+            .on_action(cx.listener(|this, _: &ExtendSideLeft, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.move_cursor(-this.side_step(), true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtendSideRight, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.move_cursor(this.side_step(), true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddNext, _, cx| this.add_cursor(this.row_step(), cx)))
+            .on_action(cx.listener(|this, _: &AddPrev, _, cx| this.add_cursor(-this.row_step(), cx)))
+            .on_action(cx.listener(|this, _: &AddSideLeft, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.add_cursor(-this.side_step(), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddSideRight, _, cx| {
+                if this.view_mode == ViewMode::Grid {
+                    this.add_cursor(this.side_step(), cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SelectLeft, _, cx| match this.view_mode {
                 _ if this.renaming.is_some() => {}
                 ViewMode::Grid => this.move_cursor(-this.side_step(), false, cx),
@@ -7775,6 +7847,16 @@ mod extend_selection_tests {
         assert_eq!(selected(5, 0, 20), ((0..=5).collect(), 0), "the selection runs up to the current item, which keeps the keyboard");
         assert_eq!(selected(5, 19, 20), ((5..20).collect(), 19));
         assert_eq!(selected(0, 19, 20), ((0..20).collect(), 19), "everything, from the first item");
+    }
+
+    #[test]
+    fn ctrl_shift_moves_keep_what_was_selected_before() {
+        use super::with_range;
+        let visible: Vec<u32> = (0..10).collect();
+        let base: HashSet<u32> = [0, 5].into_iter().collect();
+        let mut got: Vec<u32> = with_range(&base, &visible, 5, 3).into_iter().collect();
+        got.sort_unstable();
+        assert_eq!(got, [0, 3, 4, 5]);
     }
 
     #[test]

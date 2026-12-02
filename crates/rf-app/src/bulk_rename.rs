@@ -26,8 +26,8 @@ pub enum BulkRenameEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Find,
     Pattern,
+    Find,
     Case,
     Affix,
 }
@@ -118,20 +118,21 @@ impl BulkRename {
 
         let mut subs = Vec::new();
         for input in [&find, &replace, &pattern, &start, &step, &prefix, &suffix] {
-            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.recompute(cx);
-                }
+            subs.push(cx.subscribe_in(input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => this.recompute(cx),
+                // Enter in a box does what the Apply button does (and nothing while Apply is disabled)
+                InputEvent::PressEnter { .. } => this.apply(cx),
+                _ => {}
             }));
         }
-        find.update(cx, |s, cx| s.focus(window, cx));
+        pattern.update(cx, |s, cx| s.focus(window, cx));
 
         let mut this = Self {
             dir,
             names,
             items,
             siblings,
-            tab: Tab::Find,
+            tab: Tab::Pattern,
             find,
             replace,
             pattern,
@@ -360,7 +361,7 @@ impl Render for BulkRename {
             );
 
         // Mode segmented control
-        let tabs = [(Tab::Find, t!("Bul ve değiştir")), (Tab::Pattern, t!("Desen")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek"))];
+        let tabs = [(Tab::Pattern, t!("Desen")), (Tab::Find, t!("Bul ve değiştir")), (Tab::Case, t!("Büyük/küçük harf")), (Tab::Affix, t!("Önek/sonek"))];
         let mut seg = h_flex().p_0p5().gap_0p5().rounded(theme::RADIUS).bg(p.hover);
         for (i, (t, label)) in tabs.into_iter().enumerate() {
             seg = seg.child(chip(("br-tab", i), label, self.tab == t, &p).on_click(cx.listener(move |this, _, _, cx| {

@@ -1,11 +1,13 @@
 //! Bulk rename: pure name computation + validation (no I/O).
 //!
-//! [`compute`] maps every input name to its new name (or a [`RenameError`]); duplicates between
-//! the new names, collisions with sibling files that are not part of the batch, Windows-invalid
-//! characters, reserved device names and empty names are all reported per item.
+//! [`compute`] maps every input name to its new name (or a [`RenameError`]). Windows-invalid
+//! characters, reserved device names and empty names are reported per item. A new name that is
+//! already taken (by a sibling file that is not part of the batch, or by another item of the
+//! batch) is numbered: "name (1).ext", "name (2).ext", ... (the first free number, so a gap such as
+//! a missing "(1)" is filled).
 //! [`plan`] turns the result into a swap-safe sequence of renames.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use regex::RegexBuilder;
 
@@ -74,8 +76,10 @@ pub enum RenameError {
     Reserved,
     #[error("Ad çok uzun")]
     TooLong,
+    /// No longer produced by [`compute`]: a clash is numbered instead ("name (1)").
     #[error("Aynı ada çıkan başka bir öğe var")]
     Duplicate,
+    /// No longer produced by [`compute`]: a clash is numbered instead ("name (1)").
     #[error("Klasörde bu ada sahip başka bir öğe var")]
     Exists,
     #[error("Geçersiz düzenli ifade: {0}")]
@@ -91,6 +95,29 @@ pub fn split_ext(name: &str, is_dir: bool) -> (&str, &str) {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     }
+}
+
+/// "name.ext" -> "name (n).ext" (a folder: "name (n)"). Public so that the single-item rename and the in-place
+/// rename number a clash the same way as [`compute`].
+///
+/// A number the name already ends in is replaced, not stacked: "Ana (1).jpg" numbered 3 is "Ana (3).jpg",
+/// not "Ana (1) (3).jpg".
+pub fn numbered(name: &str, is_dir: bool, n: usize) -> String {
+    let (stem, ext) = split_ext(name, is_dir);
+    format!("{} ({n}){ext}", without_number(stem))
+}
+
+/// "Ana (1)" -> "Ana". Only a space and a number in brackets at the very end count, and something must stay in front.
+fn without_number(stem: &str) -> &str {
+    if let Some(body) = stem.strip_suffix(')') {
+        if let Some(open) = body.rfind(" (") {
+            let digits = &body[open + 2..];
+            if open > 0 && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return &body[..open];
+            }
+        }
+    }
+    stem
 }
 
 fn title_case(s: &str) -> String {
@@ -240,6 +267,12 @@ fn transform(item: &RenameItem, idx: usize, spec: &RenameSpec, re: Option<&Resul
 }
 
 /// Computes new names. The result has the same length/order as `items`; an unchanged name is `Ok(old)`.
+///
+/// A new name that is already taken, by a sibling in `spec.existing` or by another item of the
+/// batch, gets the first free number: "name (1).ext", "name (2).ext", ... (a folder: "name (1)"). Items whose
+/// name does not change keep it, and come first; the others are numbered in order, so of two
+/// items that end up with the same name the first keeps it. Names are compared case-insensitively.
+/// Invalid names (empty, bad characters, reserved, too long, bad regex) are still errors.
 pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, RenameError>> {
     let re = find_regex(spec);
     let mut out: Vec<Result<String, RenameError>> = items
@@ -252,20 +285,31 @@ pub fn compute(items: &[RenameItem], spec: &RenameSpec) -> Vec<Result<String, Re
         })
         .collect();
 
-    let mut count: HashMap<String, usize> = HashMap::new();
-    for n in out.iter().flatten() {
-        *count.entry(n.to_lowercase()).or_default() += 1;
-    }
-    let existing: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
-    for r in out.iter_mut() {
+    // Names that stay as they are keep them: nobody else may take them.
+    let mut taken: HashSet<String> = spec.existing.iter().map(|s| s.to_lowercase()).collect();
+    for (r, it) in out.iter().zip(items) {
         if let Ok(n) = r {
-            let k = n.to_lowercase();
-            if count.get(&k).copied().unwrap_or(0) > 1 {
-                *r = Err(RenameError::Duplicate);
-            } else if existing.contains(&k) {
-                *r = Err(RenameError::Exists);
+            if *n == it.name {
+                taken.insert(n.to_lowercase());
             }
         }
+    }
+    // Every name the batch is about to use, so a numbered name never lands on a later item's target.
+    let planned: HashSet<String> = out.iter().flatten().map(|n| n.to_lowercase()).collect();
+
+    for (r, it) in out.iter_mut().zip(items) {
+        let Ok(n) = r else { continue };
+        if *n != it.name && taken.contains(&n.to_lowercase()) {
+            let new = (1..)
+                .map(|i| numbered(n, it.is_dir, i))
+                .find(|c| {
+                    let l = c.to_lowercase();
+                    !taken.contains(&l) && !planned.contains(&l)
+                })
+                .unwrap();
+            *n = new;
+        }
+        taken.insert(n.to_lowercase());
     }
     out
 }
@@ -544,11 +588,12 @@ mod tests {
 
     #[test]
     fn conflicts() {
+        // two items to one name: the first keeps it, the second is numbered
         let r = compute(&items(&["a.txt", "b.txt"]), &pat("same", 1, 1));
-        assert_eq!(r, vec![Err(RenameError::Duplicate), Err(RenameError::Duplicate)]);
-        // case-insensitive duplicate: "a" -> "B" collides with existing batch target "b"
+        assert_eq!(ok(r), ["same.txt", "same (1).txt"]);
+        // case-insensitive: "a" -> "B" collides with "b", which stays as it is
         let r = compute(&items(&["a", "b"]), &fr("a", "B", false, false));
-        assert_eq!(r[0], Err(RenameError::Duplicate));
+        assert_eq!(ok(r), ["B (1)", "b"]);
         assert_eq!(compute(&items(&["a.txt"]), &pat("x:y", 1, 1))[0], Err(RenameError::InvalidChars));
         assert_eq!(compute(&items(&["a"]), &pat("con", 1, 1))[0], Err(RenameError::Reserved));
         assert_eq!(validate("NUL.txt"), Err(RenameError::Reserved));
@@ -557,7 +602,37 @@ mod tests {
         assert_eq!(validate("a."), Err(RenameError::TrailingDotSpace));
         let mut s = pat("keep", 1, 1);
         s.existing = vec!["KEEP".into()];
-        assert_eq!(compute(&items(&["a"]), &s)[0], Err(RenameError::Exists));
+        assert_eq!(compute(&items(&["a"]), &s)[0], Ok("keep (1)".to_string()));
+    }
+
+    #[test]
+    fn conflicts_get_a_number() {
+        // three items to one name: (1), (2)
+        let r = compute(&items(&["a.txt", "b.txt", "c.txt"]), &pat("same", 1, 1));
+        assert_eq!(ok(r), ["same.txt", "same (1).txt", "same (2).txt"]);
+
+        // (2) is taken by a sibling: (1) is still free, so it is used (the gap is filled), then (3)
+        let mut s = pat("Ana", 1, 1);
+        s.existing = vec!["Ana.jpg".into(), "Ana (2).jpg".into()];
+        assert_eq!(ok(compute(&items(&["x.jpg", "y.jpg"]), &s)), ["Ana (1).jpg", "Ana (3).jpg"]);
+
+        // a folder is numbered as a whole: no extension split
+        let dir = vec![RenameItem::new("v1.2", true, 0), RenameItem::new("x", true, 0)];
+        assert_eq!(ok(compute(&dir, &pat("v1.2", 1, 1))), ["v1.2", "v1.2 (1)"]);
+
+        // a name that already ends in a number: the number is replaced, not stacked ("Ana (1) (3)")
+        let mut s = pat("Ana (1)", 1, 1);
+        s.existing = vec!["Ana.jpg".into(), "Ana (1).jpg".into(), "Ana (2).jpg".into()];
+        assert_eq!(ok(compute(&items(&["x.jpg"]), &s)), ["Ana (3).jpg"]);
+        assert_eq!(numbered("Ana (1).jpg", false, 3), "Ana (3).jpg");
+        assert_eq!(numbered("Report (2024)", true, 1), "Report (1)");
+        assert_eq!(numbered("Notes (draft).txt", false, 1), "Notes (draft) (1).txt", "only digits count");
+        assert_eq!(numbered("(1).txt", false, 2), "(1) (2).txt", "something must stay in front");
+
+        // a case-only rename is not a conflict with itself
+        let mut s = RenameSpec::new(Mode::Case(CaseKind::Upper));
+        s.include_ext = true;
+        assert_eq!(ok(compute(&items(&["a.txt"]), &s)), ["A.TXT"]);
     }
 
     #[test]

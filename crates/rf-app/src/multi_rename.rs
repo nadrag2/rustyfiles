@@ -13,7 +13,7 @@
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
-use rf_core::rename::{self, RenameError};
+use rf_core::rename;
 
 use crate::folder_view::FolderView;
 use crate::t;
@@ -200,19 +200,27 @@ impl FolderView {
             }
             pairs.push((old, new));
         }
-        // the new names among themselves, and against the folder's other items
+        // the new names among themselves, and against the folder's other items: a clash gets the first free number
+        // ("name (1)", "name (2)", ...) instead of being refused
         let lower = |s: &str| s.to_lowercase();
+        let dirs: Vec<bool> = m.items.iter().map(|it| self.entry(it.ei).is_dir()).collect();
         let olds: std::collections::HashSet<String> = pairs.iter().map(|(o, _)| lower(o)).collect();
-        let mut seen = std::collections::HashSet::new();
-        for (old, new) in &pairs {
-            if new.is_empty() {
+        let planned: std::collections::HashSet<String> = pairs.iter().map(|(_, n)| lower(n)).collect();
+        // names that stay as they are keep them
+        let mut taken: std::collections::HashSet<String> = pairs.iter().filter(|(o, n)| o == n).map(|(_, n)| lower(n)).collect();
+        for ((old, new), is_dir) in pairs.iter_mut().zip(&dirs) {
+            if new.is_empty() || old == new {
                 continue;
             }
-            if !seen.insert(lower(new)) {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Duplicate.to_string())));
-            } else if !olds.contains(&lower(new)) && dir.join(new).exists() {
-                problems.push(format!("{old} → {new}: {}", crate::i18n::td(&RenameError::Exists.to_string())));
+            let busy = |n: &str| taken.contains(&lower(n)) || (!olds.contains(&lower(n)) && dir.join(n).exists());
+            if lower(old.as_str()) != lower(new.as_str()) && busy(new.as_str()) {
+                let free = (1..)
+                    .map(|i| rename::numbered(new.as_str(), *is_dir, i))
+                    .find(|c| !busy(c.as_str()) && !planned.contains(&lower(c.as_str())))
+                    .unwrap();
+                *new = free;
             }
+            taken.insert(lower(new.as_str()));
         }
         pairs.retain(|(o, n)| o != n);
         if !problems.is_empty() {

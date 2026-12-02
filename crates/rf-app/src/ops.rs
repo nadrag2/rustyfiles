@@ -956,7 +956,6 @@ impl FolderView {
         if !new_name.is_empty() && new_name != old {
             if let Some(dir) = self.parent_of(ei).map(|d| d.to_path_buf()) {
                 let from = dir.join(&old);
-                let to = dir.join(&new_name);
                 self.set_reselect(new_name.clone());
                 // (the row shows the new name at once, not the old one until the watcher has seen the rename)
                 self.show_renamed(&old, &new_name);
@@ -972,8 +971,8 @@ impl FolderView {
                 } else {
                     None
                 };
-                let handle = window.window_handle();
-                let (f2, n2) = (from.clone(), new_name.clone());
+                let (f2, n2, shown) = (from.clone(), new_name.clone(), new_name.clone());
+                let (old2, is_dir) = (old.clone(), self.entry(ei).is_dir());
                 cx.spawn(async move |this, cx| {
                     if let Some(r) = confirm_rx {
                         if !r.await.unwrap_or(false) {
@@ -981,20 +980,30 @@ impl FolderView {
                             return;
                         }
                     }
-                    // Another item already has that name (a case-only change is fine): say so
-                    // plainly instead of the shell's "parameter is incorrect".
-                    let (src, dst) = (f2.clone(), f2.with_file_name(&n2));
-                    let clash = cx
+                    // Another item already has that name (a case-only change is fine): the name gets the first free number,
+                    // "name (1)", "name (2)", ..., instead of being refused.
+                    let (src, typed) = (f2.clone(), n2.clone());
+                    let n2 = cx
                         .background_spawn(async move {
+                            let dst = src.with_file_name(&typed);
                             let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(&dst).is_ok()
+                            if case_only || std::fs::symlink_metadata(&dst).is_err() {
+                                return typed;
+                            }
+                            (1..)
+                                .map(|i| rf_core::rename::numbered(&typed, is_dir, i))
+                                .find(|c| std::fs::symlink_metadata(src.with_file_name(c)).is_err())
+                                .unwrap()
                         })
                         .await;
-                    if clash {
-                        let msg = format!("{}\n\n{}", n2, crate::t!("Bu adda bir öğe zaten var. Başka bir ad deneyin."));
-                        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(crate::t!("Yeniden adlandır"), msg, window, cx));
-                        let _ = this.update(cx, |v, cx| v.rename_failed(cx));
-                        return;
+                    let to = f2.with_file_name(&n2);
+                    if let Some(name) = to.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| *n != shown) {
+                        // (the row and the selection follow the name it got, not the one that was typed)
+                        let _ = this.update(cx, |v, cx| {
+                            v.set_reselect(name.clone());
+                            v.show_renamed(&old2, &name);
+                            cx.notify();
+                        });
                     }
                     let (tx, rx) = oneshot::channel::<anyhow::Result<bool>>();
                     let ftp = rf_win::ftp::is_ftp(&f2);

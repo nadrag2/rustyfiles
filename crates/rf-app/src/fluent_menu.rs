@@ -120,7 +120,8 @@ impl Item {
         Item::Sub { hint: None, label: label.into(), icon, items: Sub::Items(Rc::new(items)), click: Some(Rc::new(run)) }
     }
     pub fn hint(mut self, h: impl Into<SharedString>) -> Self {
-        if let Item::Action { hint, .. } = &mut self {
+        // (an action's shortcut, or the text at the end of a submenu's row, before its arrow)
+        if let Item::Action { hint, .. } | Item::Sub { hint, .. } = &mut self {
             *hint = Some(h.into());
         }
         self
@@ -194,8 +195,9 @@ pub struct MenuView {
     /// Keyboard highlight: (level, index).
     hl: Option<(usize, usize)>,
     pending: std::collections::HashMap<&'static str, Pending>,
-    /// Rows held back until their lazy items arrive (`hold_back`): added at the end, after a line, only when something came.
-    held: std::collections::HashMap<&'static str, Item>,
+    /// Rows held back until their lazy items arrive (`hold_back`), each with the number of rows that stood after it: added back
+    /// before those rows, or at the end after a line when none did, only when something came.
+    held: std::collections::HashMap<&'static str, (Item, usize)>,
     hover_gen: u64,
     focus: FocusHandle,
     /// Set when the levels live in their own Acrylic popup windows.
@@ -782,18 +784,24 @@ impl MenuView {
         if let Some(ix) = pos {
             let mut root: Vec<Item> = self.root.iter().cloned().collect();
             let item = root.remove(ix);
+            // (how many rows stood after it: Properties, which stays the last row when this one comes back)
+            let after = root.len() - ix;
             self.root = Rc::new(without_stray_separators(root));
-            self.held.insert(key, item);
+            self.held.insert(key, (item, after));
         }
     }
 
     pub fn set_pending(&mut self, key: &'static str, p: Pending, cx: &mut Context<Self>) {
         let empty = matches!(&p, Pending::Ready(v) if v.is_empty());
-        // a held-back row whose items came: it joins the menu at the end
-        if !empty && matches!(p, Pending::Ready(_)) && let Some(item) = self.held.remove(key) {
+        // a held-back row whose items came: it joins the menu before the rows that stood after it, or at the end after a line
+        if !empty && matches!(p, Pending::Ready(_)) && let Some((item, after)) = self.held.remove(key) {
             let mut root: Vec<Item> = self.root.iter().cloned().collect();
-            root.push(Item::Separator);
-            root.push(item);
+            if after == 0 {
+                root.push(Item::Separator);
+                root.push(item);
+            } else {
+                root.insert(root.len().saturating_sub(after), item);
+            }
             self.root = Rc::new(without_stray_separators(root));
             self.root_gen += 1;
             self.glides.borrow_mut().clear();
